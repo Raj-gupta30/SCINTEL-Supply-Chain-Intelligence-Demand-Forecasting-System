@@ -1,0 +1,6 @@
+warehouse_id,region,capacity
+WH_01,North,50000
+WH_02,South,40000
+WH_03,East,35000
+WH_04,West,45000
+WH_05,Central,30000
