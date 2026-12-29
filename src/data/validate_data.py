@@ -67,6 +67,28 @@ check_fk(inventory, "warehouse_id", warehouses, "warehouse_id")
 check_fk(product_suppliers, "sku_id", products, "sku_id")
 check_fk(product_suppliers, "supplier_id", suppliers, "supplier_id")
 
+# Product-supplier business relationship validation
+po_mapping = purchase_orders[
+    ["sku_id", "supplier_id"]
+].drop_duplicates()
+
+approved_mapping = product_suppliers[
+    ["sku_id", "supplier_id"]
+].drop_duplicates()
+
+check = po_mapping.merge(
+    approved_mapping,
+    on=["sku_id", "supplier_id"],
+    how="left",
+    indicator=True
+)
+
+invalid_pairs = (check["_merge"] == "left_only").sum()
+
+print("Unapproved product-supplier pairs:", invalid_pairs)
+
+assert invalid_pairs == 0
+
 # DATE VALIDATION
 date_columns = {
     "purchase_orders": ["order_date", "promised_date", "actual_receipt_date"],
@@ -102,14 +124,14 @@ expected_late = (purchase_orders["actual_receipt_date"] > purchase_orders["promi
 
 assert (purchase_orders["supplier_late_flag"] == expected_late).all()
 
-# 6. MISSING VALUE AUDIT
+# MISSING VALUE AUDIT
 print("\nMISSING VALUE AUDIT")
 
 for name, df in tables.items():
     missing = df.isnull().sum().sum()
     print(f"{name}: {missing} missing values")
 
-# 7. TARGET DISTRIBUTION
+# TARGET DISTRIBUTION
 print("\nSUPPLIER LATE DISTRIBUTION")
 
 print(purchase_orders["supplier_late_flag"].value_counts(normalize=True).round(3))

@@ -44,83 +44,99 @@ warehouses = pd.DataFrame({
 })
 
 # PRODUCT-SUPPLIER MAPPING
+mapping_records = []
 
-product_suppliers = pd.DataFrame({
-    "sku_id": rng.choice(products["sku_id"], 400),
-    "supplier_id": rng.choice(suppliers["supplier_id"], 400),
-    "min_order_qty": rng.choice([10, 20, 50, 100], 400)
-}).drop_duplicates(["sku_id", "supplier_id"])
+for sku in products["sku_id"]:
+    selected = rng.choice(
+        suppliers["supplier_id"],
+        size=int(rng.integers(1, 4)),
+        replace=False
+    )
+
+    for supplier_id in selected:
+        mapping_records.append({
+            "sku_id": sku,
+            "supplier_id": supplier_id,
+            "min_order_qty": int(rng.choice([10, 20, 50, 100]))
+        })
+
+product_suppliers = pd.DataFrame(mapping_records)
+
+print("Product-supplier relationships:",
+      len(product_suppliers))
+
+print("Products without suppliers:",
+      products["sku_id"].isin(
+          product_suppliers["sku_id"]
+      ).eq(False).sum())
+
 
 # PURCHASE ORDERS
 
 n_orders = 1500
 
-supplier_idx = rng.integers(0, n_suppliers, n_orders)
-order_dates = START_DATE + pd.to_timedelta(
-    rng.integers(0, (END_DATE - START_DATE).days - 15, n_orders),
-    unit="D"
-)
+# Select valid product-supplier combinations
+selected_pairs = product_suppliers.iloc[
+    rng.integers(0, len(product_suppliers), n_orders)
+].reset_index(drop=True)
 
-selected_suppliers = suppliers.iloc[supplier_idx].reset_index(drop=True)
+selected_suppliers = suppliers.set_index("supplier_id").loc[selected_pairs["supplier_id"]].reset_index()
+
+supplier_reliability = selected_suppliers["reliability_score"].to_numpy()
 
 base_lead = selected_suppliers["base_lead_time_days"].to_numpy()
-lead_std = selected_suppliers["lead_time_std_days"].to_numpy()
-reliability = selected_suppliers["reliability_score"].to_numpy()
 
-delay_days = np.maximum(0,
-    np.round(rng.normal(
-        loc=(1 - reliability) * 12,
-        scale=lead_std
-    )).astype(int)
+max_order_offset = (END_DATE - START_DATE).days - 25
+
+order_dates = START_DATE + pd.to_timedelta(
+    rng.integers(0, max_order_offset + 1, n_orders), unit="D"
 )
 
-actual_lead = base_lead + delay_days
+late_probability = 1 - supplier_reliability
+
+supplier_late = (rng.random(n_orders) < late_probability).astype(int)
+
+extra_delay = np.where(
+    supplier_late == 1,
+    rng.integers(1, 8, n_orders),
+    0
+)
+
+actual_lead = base_lead + extra_delay
+
+ordered_qty = rng.integers(10, 500, n_orders)
+
+received_qty = np.round(
+    ordered_qty * rng.uniform(0.92, 1.0, n_orders)
+).astype(int)
 
 purchase_orders = pd.DataFrame({
     "po_id": [f"PO_{i:05d}" for i in range(n_orders)],
-    "sku_id": rng.choice(products["sku_id"], n_orders),
-    "supplier_id": selected_suppliers["supplier_id"],
+    "sku_id": selected_pairs["sku_id"],
+    "supplier_id": selected_pairs["supplier_id"],
     "warehouse_id": rng.choice(warehouses["warehouse_id"], n_orders),
     "order_date": order_dates,
-    "ordered_qty": rng.integers(10, 500, n_orders),
+    "ordered_qty": ordered_qty,
     "promised_date": order_dates + pd.to_timedelta(base_lead, unit="D"),
-    "actual_receipt_date": order_dates + pd.to_timedelta(
-        actual_lead, unit="D"
-    ),
-    "received_qty": np.round(
-        rng.uniform(0.92, 1.0, n_orders)
-        * rng.integers(10, 500, n_orders)
-    ).astype(int)
+    "actual_receipt_date": order_dates + pd.to_timedelta(actual_lead, unit="D"),
+    "received_qty": received_qty
 })
 
-# Correct received quantity
-purchase_orders["received_qty"] = (
-    purchase_orders["ordered_qty"]
-    * rng.uniform(0.92, 1.0, n_orders)
-).round().astype(int)
+purchase_orders["supplier_late_flag"] = (purchase_orders["actual_receipt_date"] > purchase_orders["promised_date"]).astype(int)
 
-purchase_orders["supplier_late_flag"] = (
-    purchase_orders["actual_receipt_date"]
-    > purchase_orders["promised_date"]
-).astype(int)
-
-purchase_orders["actual_lead_time"] = (
-    purchase_orders["actual_receipt_date"]
-    - purchase_orders["order_date"]
-).dt.days
+purchase_orders["actual_lead_time"] = (purchase_orders["actual_receipt_date"] - purchase_orders["order_date"]).dt.days
 
 # INBOUND SHIPMENTS
+shipments = purchase_orders[["po_id", "supplier_id", "warehouse_id", "promised_date", "actual_receipt_date"]].copy()
 
-shipments = purchase_orders[["po_id", "supplier_id", "warehouse_id","promised_date", "actual_receipt_date"]].copy()
+shipments["shipment_id"] = [f"SHIP_{i:05d}" for i in range(n_orders)]
 
-shipments["shipment_id"] = [f"SHIP_{i:05d}" for i in range(len(shipments))]
-
-shipments["dispatch_date"] = (purchase_orders["order_date"].values + pd.to_timedelta(base_lead * 0, unit="D"))
+shipments["dispatch_date"] = (purchase_orders["order_date"]+ pd.Timedelta(days=1))
 
 shipments["is_late"] = (shipments["actual_receipt_date"] > shipments["promised_date"]).astype(int)
 
-# INVENTORY SNAPSHOTS
 
+# INVENTORY SNAPSHOTS
 inventory = pd.MultiIndex.from_product(
     [
         products["sku_id"],
