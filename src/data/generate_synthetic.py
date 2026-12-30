@@ -136,22 +136,140 @@ shipments["dispatch_date"] = (purchase_orders["order_date"]+ pd.Timedelta(days=1
 shipments["is_late"] = (shipments["actual_receipt_date"] > shipments["promised_date"]).astype(int)
 
 
-# INVENTORY SNAPSHOTS
-inventory = pd.MultiIndex.from_product(
+# DEMAND + CAUSAL INVENTORY SIMULATION
+dates = pd.date_range(START_DATE, END_DATE, freq="D")
+
+# One record per SKU, warehouse and date
+daily = pd.MultiIndex.from_product(
     [
         products["sku_id"],
         warehouses["warehouse_id"],
-        pd.date_range(START_DATE, END_DATE, freq="D")
+        dates
     ],
     names=["sku_id", "warehouse_id", "snapshot_date"]
 ).to_frame(index=False)
 
-inventory["on_hand_qty"] = rng.integers(0, 600, len(inventory))
+# Generate realistic demand
+category_demand = {
+    "Electronics": 1.5,
+    "Fashion": 3.0,
+    "Home": 2.5,
+    "Beauty": 4.0,
+    "Grocery": 8.0
+}
 
-inventory["reorder_point"] = rng.integers(50, 150, len(inventory))
+sku_demand = products.set_index("sku_id")["category"].map(category_demand)
 
-inventory["stockout_flag"] = (inventory["on_hand_qty"] == 0).astype(int)
+# SKU-specific demand variation
+sku_multiplier = pd.Series(
+    rng.uniform(0.75, 1.25, len(products)),
+    index=products["sku_id"]
+)
 
+daily["base_demand"] = (daily["sku_id"].map(sku_demand) * daily["sku_id"].map(sku_multiplier))
+
+# Weekly seasonality
+day_of_week = daily["snapshot_date"].dt.day_of_week
+
+weekly_multiplier = np.where(
+    day_of_week >= 5,
+    1.25,
+    1.0
+)
+
+daily["demand_qty"] = rng.poisson(
+    lam=daily["base_demand"].to_numpy() * weekly_multiplier
+)
+
+# AGGREGATE INBOUND RECEIPTS
+receipts = (
+    purchase_orders.groupby(
+        ["sku_id", "warehouse_id", "actual_receipt_date"],
+        as_index=False
+    )["received_qty"].sum()
+    .rename(columns={
+        "actual_receipt_date": "snapshot_date",
+        "received_qty": "inbound_qty"
+    })
+)
+
+daily = daily.merge(
+    receipts,
+    on=["sku_id", "warehouse_id", "snapshot_date"],
+    how="left"
+)
+
+daily["inbound_qty"] = (daily["inbound_qty"].fillna(0).astype(int))
+
+daily = daily.sort_values(["sku_id", "warehouse_id", "snapshot_date"]).reset_index(drop=True)
+
+# SIMULATE INVENTORY MOVEMENTS
+inventory_records = []
+
+for (sku_id, warehouse_id), group in daily.groupby(["sku_id", "warehouse_id"], sort=False):
+    group = group.sort_values("snapshot_date")
+
+    # Initial stock
+    opening_stock = int(rng.integers(80, 181))
+
+    # Reorder point based on expected weekly demand
+    mean_demand = group["demand_qty"].mean()
+
+    reorder_point = int(np.ceil(mean_demand * 7 + 10))
+
+    for row in group.itertuples(index=False):
+
+        opening_qty = opening_stock
+        inbound_qty = int(row.inbound_qty)
+        demand_qty = int(row.demand_qty)
+
+        available_qty = opening_qty + inbound_qty
+
+        fulfilled_qty = min(demand_qty, available_qty)
+
+        lost_sales_qty = max(0, demand_qty - available_qty)
+
+        closing_qty = available_qty - fulfilled_qty
+
+        stockout_flag = int(lost_sales_qty > 0)
+
+        inventory_records.append({
+            "sku_id": sku_id,
+            "warehouse_id": warehouse_id,
+            "snapshot_date": row.snapshot_date,
+            "opening_qty": opening_qty,
+            "inbound_qty": inbound_qty,
+            "demand_qty": demand_qty,
+            "fulfilled_qty": fulfilled_qty,
+            "lost_sales_qty": lost_sales_qty,
+            "on_hand_qty": closing_qty,
+            "reorder_point": reorder_point,
+            "stockout_flag": stockout_flag
+        })
+
+        opening_stock = closing_qty
+
+inventory = pd.DataFrame(inventory_records)
+
+# DAILY SALES TABLE
+sales_daily = inventory[[
+    "sku_id",
+    "warehouse_id",
+    "snapshot_date",
+    "demand_qty",
+    "fulfilled_qty",
+    "lost_sales_qty"
+]].copy()
+
+print("\nInventory simulation completed")
+
+print("Total demand:", sales_daily["demand_qty"].sum())
+
+print("Total fulfilled sales:", sales_daily["fulfilled_qty"].sum())
+
+print("Total lost sales:", sales_daily["lost_sales_qty"].sum())
+
+print("Stockout event rate:", round(inventory["stockout_flag"].mean() * 100, 2), "%")
 
 tables = {
     "suppliers": suppliers,
@@ -160,6 +278,7 @@ tables = {
     "product_suppliers": product_suppliers,
     "purchase_orders": purchase_orders,
     "shipments": shipments,
+    "sales_daily": sales_daily,
     "inventory_daily": inventory
 }
 

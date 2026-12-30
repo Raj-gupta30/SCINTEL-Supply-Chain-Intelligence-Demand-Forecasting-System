@@ -14,7 +14,8 @@ tables = {
         "product_suppliers",
         "purchase_orders",
         "shipments",
-        "inventory_daily"
+        "inventory_daily",
+        "sales_daily"
     ]
 }
 
@@ -25,6 +26,7 @@ product_suppliers = tables["product_suppliers"]
 purchase_orders = tables["purchase_orders"]
 shipments = tables["shipments"]
 inventory = tables["inventory_daily"]
+sales_daily = tables["sales_daily"]
 
 # UNIQUE KEY VALIDATION
 primary_keys = {
@@ -66,6 +68,9 @@ check_fk(inventory, "warehouse_id", warehouses, "warehouse_id")
 
 check_fk(product_suppliers, "sku_id", products, "sku_id")
 check_fk(product_suppliers, "supplier_id", suppliers, "supplier_id")
+
+check_fk(sales_daily, "sku_id", products, "sku_id")
+check_fk(sales_daily, "warehouse_id", warehouses, "warehouse_id")
 
 # Product-supplier business relationship validation
 po_mapping = purchase_orders[
@@ -117,8 +122,6 @@ assert purchase_orders["supplier_late_flag"].isin([0, 1]).all()
 
 assert inventory["stockout_flag"].isin([0, 1]).all()
 
-assert (inventory["stockout_flag"] == (inventory["on_hand_qty"] == 0).astype(int)).all()
-
 # Verify target consistency
 expected_late = (purchase_orders["actual_receipt_date"] > purchase_orders["promised_date"]).astype(int)
 
@@ -139,5 +142,81 @@ print(purchase_orders["supplier_late_flag"].value_counts(normalize=True).round(3
 print("\nSTOCKOUT DISTRIBUTION")
 
 print(inventory["stockout_flag"].value_counts(normalize=True).round(3))
+
+# INVENTORY FLOW VALIDATION
+# No negative inventory
+assert (inventory["on_hand_qty"] >= 0).all()
+
+assert (inventory["opening_qty"] >= 0).all()
+assert (inventory["inbound_qty"] >= 0).all()
+
+# Inventory balance equation
+expected_closing = (inventory["opening_qty"] + inventory["inbound_qty"] - inventory["fulfilled_qty"])
+
+assert (
+    inventory["on_hand_qty"] == expected_closing
+).all()
+
+# Demand fulfillment equation
+expected_demand = (
+    inventory["fulfilled_qty"]
+    + inventory["lost_sales_qty"]
+)
+
+assert (
+    inventory["demand_qty"] == expected_demand
+).all()
+
+# Stockout must mean unmet demand
+expected_stockout = (
+    inventory["lost_sales_qty"] > 0
+).astype(int)
+
+assert (
+    inventory["stockout_flag"] == expected_stockout
+).all()
+
+# Sales and inventory consistency
+assert (
+    sales_daily["demand_qty"].equals(
+        inventory["demand_qty"]
+    )
+)
+
+assert (
+    sales_daily["fulfilled_qty"].equals(
+        inventory["fulfilled_qty"]
+    )
+)
+
+assert (
+    sales_daily["lost_sales_qty"].equals(
+        inventory["lost_sales_qty"]
+    )
+)
+
+print("\nINVENTORY FLOW VALIDATION PASSED!")
+
+print(
+    "Total demand:",
+    inventory["demand_qty"].sum()
+)
+
+print(
+    "Total fulfilled:",
+    inventory["fulfilled_qty"].sum()
+)
+
+print(
+    "Total lost sales:",
+    inventory["lost_sales_qty"].sum()
+)
+
+print(
+    "Stockout event rate:",
+    round(inventory["stockout_flag"].mean() * 100, 2),
+    "%"
+)
+
 
 print("\nALL DATA VALIDATION CHECKS PASSED!")
