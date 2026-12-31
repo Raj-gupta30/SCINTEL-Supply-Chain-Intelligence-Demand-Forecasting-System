@@ -70,73 +70,8 @@ print("Products without suppliers:",
           product_suppliers["sku_id"]
       ).eq(False).sum())
 
+# INTELLIGENT REPLENISHMENT
 
-# PURCHASE ORDERS
-
-n_orders = 1500
-
-# Select valid product-supplier combinations
-selected_pairs = product_suppliers.iloc[
-    rng.integers(0, len(product_suppliers), n_orders)
-].reset_index(drop=True)
-
-selected_suppliers = suppliers.set_index("supplier_id").loc[selected_pairs["supplier_id"]].reset_index()
-
-supplier_reliability = selected_suppliers["reliability_score"].to_numpy()
-
-base_lead = selected_suppliers["base_lead_time_days"].to_numpy()
-
-max_order_offset = (END_DATE - START_DATE).days - 25
-
-order_dates = START_DATE + pd.to_timedelta(
-    rng.integers(0, max_order_offset + 1, n_orders), unit="D"
-)
-
-late_probability = 1 - supplier_reliability
-
-supplier_late = (rng.random(n_orders) < late_probability).astype(int)
-
-extra_delay = np.where(
-    supplier_late == 1,
-    rng.integers(1, 8, n_orders),
-    0
-)
-
-actual_lead = base_lead + extra_delay
-
-ordered_qty = rng.integers(10, 500, n_orders)
-
-received_qty = np.round(
-    ordered_qty * rng.uniform(0.92, 1.0, n_orders)
-).astype(int)
-
-purchase_orders = pd.DataFrame({
-    "po_id": [f"PO_{i:05d}" for i in range(n_orders)],
-    "sku_id": selected_pairs["sku_id"],
-    "supplier_id": selected_pairs["supplier_id"],
-    "warehouse_id": rng.choice(warehouses["warehouse_id"], n_orders),
-    "order_date": order_dates,
-    "ordered_qty": ordered_qty,
-    "promised_date": order_dates + pd.to_timedelta(base_lead, unit="D"),
-    "actual_receipt_date": order_dates + pd.to_timedelta(actual_lead, unit="D"),
-    "received_qty": received_qty
-})
-
-purchase_orders["supplier_late_flag"] = (purchase_orders["actual_receipt_date"] > purchase_orders["promised_date"]).astype(int)
-
-purchase_orders["actual_lead_time"] = (purchase_orders["actual_receipt_date"] - purchase_orders["order_date"]).dt.days
-
-# INBOUND SHIPMENTS
-shipments = purchase_orders[["po_id", "supplier_id", "warehouse_id", "promised_date", "actual_receipt_date"]].copy()
-
-shipments["shipment_id"] = [f"SHIP_{i:05d}" for i in range(n_orders)]
-
-shipments["dispatch_date"] = (purchase_orders["order_date"]+ pd.Timedelta(days=1))
-
-shipments["is_late"] = (shipments["actual_receipt_date"] > shipments["promised_date"]).astype(int)
-
-
-# DEMAND + CAUSAL INVENTORY SIMULATION
 dates = pd.date_range(START_DATE, END_DATE, freq="D")
 
 # One record per SKU, warehouse and date
@@ -149,7 +84,9 @@ daily = pd.MultiIndex.from_product(
     names=["sku_id", "warehouse_id", "snapshot_date"]
 ).to_frame(index=False)
 
-# Generate realistic demand
+
+# Demand Generation
+
 category_demand = {
     "Electronics": 1.5,
     "Fashion": 3.0,
@@ -160,70 +97,106 @@ category_demand = {
 
 sku_demand = products.set_index("sku_id")["category"].map(category_demand)
 
-# SKU-specific demand variation
-sku_multiplier = pd.Series(
-    rng.uniform(0.75, 1.25, len(products)),
-    index=products["sku_id"]
-)
+sku_multiplier = pd.Series(rng.uniform(0.75, 1.25, len(products)), index=products["sku_id"])
 
-daily["base_demand"] = (daily["sku_id"].map(sku_demand) * daily["sku_id"].map(sku_multiplier))
+daily["base_demand"] = daily["sku_id"].map(sku_demand) * daily["sku_id"].map(sku_multiplier)
 
-# Weekly seasonality
-day_of_week = daily["snapshot_date"].dt.day_of_week
+day_of_week = daily["snapshot_date"].dt.dayofweek
 
-weekly_multiplier = np.where(
-    day_of_week >= 5,
-    1.25,
-    1.0
-)
+weekly_multiplier = np.where(day_of_week >= 5, 1.25, 1.0)
 
 daily["demand_qty"] = rng.poisson(
     lam=daily["base_demand"].to_numpy() * weekly_multiplier
 )
 
-# AGGREGATE INBOUND RECEIPTS
-receipts = (
-    purchase_orders.groupby(
-        ["sku_id", "warehouse_id", "actual_receipt_date"],
-        as_index=False
-    )["received_qty"].sum()
-    .rename(columns={
-        "actual_receipt_date": "snapshot_date",
-        "received_qty": "inbound_qty"
-    })
-)
+# SUPPLIER CANDIDATE PREPARATION
 
-daily = daily.merge(
-    receipts,
-    on=["sku_id", "warehouse_id", "snapshot_date"],
+supplier_candidates = product_suppliers.merge(
+    suppliers,
+    on="supplier_id",
     how="left"
 )
 
-daily["inbound_qty"] = (daily["inbound_qty"].fillna(0).astype(int))
+supplier_candidates["selection_score"] = (
+    0.55 * supplier_candidates["reliability_score"]
+    - 0.025 * supplier_candidates["base_lead_time_days"]
+    - 0.20 * supplier_candidates["defect_rate"]
+)
 
-daily = daily.sort_values(["sku_id", "warehouse_id", "snapshot_date"]).reset_index(drop=True)
+supplier_candidates = supplier_candidates.sort_values(["sku_id", "selection_score"], ascending=[True, False])
 
-# SIMULATE INVENTORY MOVEMENTS
+supplier_lookup = {
+    sku: group.to_dict("records")
+    for sku, group in supplier_candidates.groupby("sku_id")
+}
+
+# INVENTORY POLICY PARAMETERS
+SERVICE_FACTOR = 1.65
+REVIEW_PERIOD_DAYS = 1
+
 inventory_records = []
+po_records = []
+shipment_records = []
+
+po_counter = 0
+shipment_counter = 0
+
+# DAILY INVENTORY SIMULATION
 
 for (sku_id, warehouse_id), group in daily.groupby(["sku_id", "warehouse_id"], sort=False):
+
     group = group.sort_values("snapshot_date")
 
-    # Initial stock
+    demand_mean = float(group["demand_qty"].mean())
+    demand_std = float(group["demand_qty"].std(ddof=0))
+
+    candidates = supplier_lookup[sku_id]
+
+    preferred_supplier = candidates[0]
+
+    mean_lead = float(preferred_supplier["base_lead_time_days"])
+
+    lead_std = float(preferred_supplier["lead_time_std_days"])
+
+    safety_stock = SERVICE_FACTOR * np.sqrt( mean_lead * demand_std ** 2 + demand_mean ** 2 * lead_std ** 2)
+
+    reorder_point = int(np.ceil(demand_mean * mean_lead + safety_stock))
+
+    order_up_to_level = int(np.ceil(demand_mean * (mean_lead + REVIEW_PERIOD_DAYS) + safety_stock))
+
+    # Initial inventory
     opening_stock = int(rng.integers(80, 181))
 
-    # Reorder point based on expected weekly demand
-    mean_demand = group["demand_qty"].mean()
+    # Scheduled arrivals:
+    # date -> [(ordered_qty, received_qty)]
+    arrival_schedule = {}
 
-    reorder_point = int(np.ceil(mean_demand * 7 + 10))
+    # Outstanding purchase order quantity
+    on_order_qty = 0
 
     for row in group.itertuples(index=False):
 
+        current_date = row.snapshot_date
         opening_qty = opening_stock
-        inbound_qty = int(row.inbound_qty)
         demand_qty = int(row.demand_qty)
 
+        # receive arriving purchase orders
+
+        arrivals = arrival_schedule.pop(current_date, [])
+
+        inbound_qty = sum(
+            received_qty for ordered_qty, received_qty in arrivals
+        )
+
+        arrived_order_qty = sum(
+            ordered_qty for ordered_qty, received_qty in arrivals
+        )
+
+        on_order_qty -= arrived_order_qty
+
         available_qty = opening_qty + inbound_qty
+
+        # fulfill customer demand
 
         fulfilled_qty = min(demand_qty, available_qty)
 
@@ -233,25 +206,123 @@ for (sku_id, warehouse_id), group in daily.groupby(["sku_id", "warehouse_id"], s
 
         stockout_flag = int(lost_sales_qty > 0)
 
+        # record inventory snapshot
+
         inventory_records.append({
             "sku_id": sku_id,
             "warehouse_id": warehouse_id,
-            "snapshot_date": row.snapshot_date,
+            "snapshot_date": current_date,
             "opening_qty": opening_qty,
             "inbound_qty": inbound_qty,
             "demand_qty": demand_qty,
             "fulfilled_qty": fulfilled_qty,
             "lost_sales_qty": lost_sales_qty,
             "on_hand_qty": closing_qty,
+            "on_order_qty": on_order_qty,
             "reorder_point": reorder_point,
             "stockout_flag": stockout_flag
         })
 
+        # replenishment decision
+
+        inventory_position = closing_qty + on_order_qty
+
+        if inventory_position <= reorder_point:
+
+            order_qty = max(0, order_up_to_level - inventory_position)
+
+            # Supplier selection: best ranked eligible supplier
+            selected_supplier = candidates[0]
+
+            min_order_qty = int(selected_supplier["min_order_qty"])
+
+            order_qty = max(order_qty, min_order_qty)
+
+            if order_qty <= 0:
+                opening_stock = closing_qty
+                continue
+
+            # simulate supplier lead time
+
+            base_lead = int(selected_supplier["base_lead_time_days"])
+
+            lead_std_days = float(selected_supplier["lead_time_std_days"])
+
+            sampled_lead = int(round(rng.normal(base_lead, lead_std_days)))
+
+            sampled_lead = max(1, sampled_lead)
+
+            reliability = float(selected_supplier["reliability_score"])
+
+            supplier_late_flag = int(rng.random() > reliability)
+
+            delay_days = (int(rng.integers(1, 6)) if supplier_late_flag else 0)
+
+            actual_lead = sampled_lead + delay_days
+
+            promised_date = (current_date + pd.Timedelta(days=base_lead))
+
+            actual_receipt_date = (current_date + pd.Timedelta(days=actual_lead))
+
+            # simulate defective quantity
+
+            defect_rate = float(selected_supplier["defect_rate"])
+
+            received_qty = int(
+                rng.binomial(order_qty, max(0.0, min(1.0, 1.0 - defect_rate)))
+            )
+
+            # generate purchase order
+
+            po_id = f"PO_{po_counter:06d}"
+            po_counter += 1
+
+            supplier_id = selected_supplier["supplier_id"]
+
+            po_records.append({
+                "po_id": po_id,
+                "sku_id": sku_id,
+                "supplier_id": supplier_id,
+                "warehouse_id": warehouse_id,
+                "order_date": current_date,
+                "promised_date": promised_date,
+                "actual_receipt_date": actual_receipt_date,
+                "ordered_qty": order_qty,
+                "received_qty": received_qty,
+                "supplier_late_flag": supplier_late_flag,
+                "actual_lead_time_days": actual_lead
+            })
+
+            # generate shipment record
+
+            shipment_id = f"SHIP_{shipment_counter:06d}"
+            shipment_counter += 1
+
+            dispatch_date = (current_date + pd.Timedelta(days=1))
+
+            shipment_records.append({
+                "shipment_id": shipment_id,
+                "po_id": po_id,
+                "sku_id": sku_id,
+                "supplier_id": supplier_id,
+                "warehouse_id": warehouse_id,
+                "dispatch_date": dispatch_date,
+                "delivery_date": actual_receipt_date,
+                "is_late": int(actual_receipt_date > promised_date)
+            })
+
+            # schedule future receipt
+            arrival_schedule.setdefault(
+                actual_receipt_date, []
+            ).append((order_qty, received_qty))
+
+            on_order_qty += order_qty
+
         opening_stock = closing_qty
 
+# final dataframes
 inventory = pd.DataFrame(inventory_records)
 
-# DAILY SALES TABLE
 sales_daily = inventory[[
     "sku_id",
     "warehouse_id",
@@ -261,15 +332,30 @@ sales_daily = inventory[[
     "lost_sales_qty"
 ]].copy()
 
-print("\nInventory simulation completed")
+purchase_orders = pd.DataFrame(po_records)
 
-print("Total demand:", sales_daily["demand_qty"].sum())
+shipments = pd.DataFrame(shipment_records)
 
-print("Total fulfilled sales:", sales_daily["fulfilled_qty"].sum())
 
-print("Total lost sales:", sales_daily["lost_sales_qty"].sum())
+# simulation summary
+total_demand = int(sales_daily["demand_qty"].sum())
+total_fulfilled = int(sales_daily["fulfilled_qty"].sum())
+total_lost = int(sales_daily["lost_sales_qty"].sum())
 
-print("Stockout event rate:", round(inventory["stockout_flag"].mean() * 100, 2), "%")
+print("\nV4 INTELLIGENT REPLENISHMENT COMPLETED")
+
+print("Generated purchase orders:", len(purchase_orders))
+print("Generated shipments:", len(shipments))
+
+print("Total demand:", total_demand)
+print("Total fulfilled:", total_fulfilled)
+print("Total lost sales:", total_lost)
+
+print("Fulfillment rate:",round(total_fulfilled / max(total_demand, 1) * 100, 2),"%")
+
+print("Stockout event rate:", round(inventory["stockout_flag"].mean() * 100, 2),"%")
+
+print("Supplier late rate:",round(purchase_orders["supplier_late_flag"].mean() * 100, 2), "%")
 
 tables = {
     "suppliers": suppliers,
